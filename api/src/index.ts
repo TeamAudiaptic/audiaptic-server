@@ -108,6 +108,48 @@ app.register(fastifySwaggerUi, {
 // Only audio, image, and video uploads are accepted
 const ALLOWED_UPLOAD_TYPE = /^(audio|image|video)\/[\w.+-]+\s*(;|$)/i;
 
+const INDEX_FILE = 'index.json';
+
+// Rebuilds <folder>/index.json from whatever is currently in that folder
+// (direct children only), so it stays correct after adds and removals.
+// An existing index.json is simply overwritten with the fresh listing.
+async function updateFolderIndex(folder: string): Promise<void> {
+    const prefix = folder ? `${folder}/` : '';
+    const files: string[] = [];
+    const folders: string[] = [];
+
+    let continuationToken: string | undefined;
+    do {
+        const page = await s3Client.send(new ListObjectsV2Command({
+            Bucket: BUCKET_NAME,
+            Prefix: prefix,
+            Delimiter: '/',
+            ContinuationToken: continuationToken,
+        }));
+        for (const obj of page.Contents || []) {
+            const name = obj.Key!.slice(prefix.length);
+            if (!name || name === INDEX_FILE) continue;
+            files.push(name);
+        }
+        for (const cp of page.CommonPrefixes || []) {
+            // "a/b/" -> "b"
+            const name = cp.Prefix!.slice(prefix.length).replace(/\/$/, '');
+            if (name) folders.push(name);
+        }
+        continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (continuationToken);
+
+    files.sort((a, b) => a.localeCompare(b));
+    folders.sort((a, b) => a.localeCompare(b));
+
+    await s3Client.send(new PutObjectCommand({
+        Bucket: BUCKET_NAME,
+        Key: `${prefix}${INDEX_FILE}`,
+        Body: JSON.stringify({ files, folders }, null, 2),
+        ContentType: 'application/json',
+    }));
+}
+
 // Upload to R2
 app.route({
     method: 'POST',
@@ -140,6 +182,14 @@ app.route({
             });
 
             const response = await s3Client.send(command);
+
+            // Keep index.json in sync: the file's own folder, plus every parent
+            // (a parent's index lists subfolders, which may be new)
+            const parts = fileName.split('/').slice(0, -1);
+            for (let i = parts.length; i >= 0; i--) {
+                await updateFolderIndex(parts.slice(0, i).join('/'));
+            }
+
             const result: R2UploadResponse201 = {
                 success: true,
                 message: `File ${fileName} uploaded successfully`,
